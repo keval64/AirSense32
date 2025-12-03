@@ -1,0 +1,399 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// Definición de pines
+#define DHT_PIN 4
+#define DSM501A_PIN 5
+#define MQ135_PIN 34
+
+// Configuración OLED
+#define OLED_SDA 21
+#define OLED_SCL 22
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDR 0x3C
+
+// Configuración DHT
+#define DHT_TYPE DHT11
+DHT dht(DHT_PIN, DHT_TYPE);
+
+//  OLED
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+//  CREDENCIALES WiFi
+const char* ssid = "";
+const char* password = "";
+
+// API KEY CORRECTA DE THINGSPEAK
+const char* thingspeak_api_key = "ZHH8XFBRYKHV5Z7J";
+const char* thingspeak_server = "http://api.thingspeak.com/update";
+
+// LÍMITES DE ALERTA
+const float PM25_ALERT_LIMIT = 15.0;    // Alerta PM2.5 > 15 μg/m³
+const float CO2_ALERT_LIMIT = 5000.0;   // Alerta CO2 > 5000 ppm
+
+// Variables para sensores
+volatile unsigned long lowpulseoccupancy = 0;
+volatile unsigned long pulseCount = 0;
+unsigned long starttime;
+unsigned long sampletime_ms = 30000;
+float ratio = 0;
+float concentration = 0;
+float mq135_voltage = 0;
+float mq135_ppm = 0;
+float R0 = 76.63;
+float temperature = 0;
+
+// Variables para alertas
+bool alertActivePM25 = false;
+bool alertActiveCO2 = false;
+String alertMessage = "";
+unsigned long lastAlertBlink = 0;
+bool alertBlinkState = false;
+
+// Temporizadores
+unsigned long lastThingSpeakUpdate = 0;
+unsigned long lastDisplayUpdate = 0;
+const unsigned long thingspeakInterval = 20000;
+const unsigned long displayInterval = 1000;
+const unsigned long alertBlinkInterval = 500;
+
+// DECLARACIÓN DE LA FUNCIÓN DE INTERRUPCIÓN
+
+void IRAM_ATTR DSM501A_ISR() {
+  unsigned long currentMicros = micros();
+  lowpulseoccupancy += currentMicros - pulseCount;
+  pulseCount = currentMicros;
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Inicializar OLED
+  initializeOLED();
+  
+  // Inicializar sensores
+  dht.begin();
+  pinMode(DSM501A_PIN, INPUT);
+  pinMode(MQ135_PIN, INPUT);
+  
+  // Configurar interrupción para DSM501A
+  attachInterrupt(digitalPinToInterrupt(DSM501A_PIN), DSM501A_ISR, CHANGE);
+  starttime = millis();
+  
+  // Conectar a WiFi
+  connectToWiFi();
+  
+  Serial.println(" AirSense32 Inicializado");
+  Serial.println(" WiFi: SITECH");
+  Serial.println(" ThingSpeak: API Key Configurada");
+  Serial.println(" Iniciando monitoreo ambiental...");
+}
+
+void loop() {
+  // Leer DHT11 cada 3 segundos
+  static unsigned long lastDHTRead = 0;
+  if (millis() - lastDHTRead > 3000) {
+    readDHT();
+    lastDHTRead = millis();
+  }
+  
+  // Leer MQ-135 cada 2 segundos
+  static unsigned long lastMQ135Read = 0;
+  if (millis() - lastMQ135Read > 2000) {
+    readMQ135();
+    checkCO2Alert();
+    lastMQ135Read = millis();
+  }
+  
+  // Procesar DSM501A cada 30 segundos
+  static unsigned long lastDSMProcess = 0;
+  if (millis() - lastDSMProcess > sampletime_ms) {
+    processDSM501A();
+    checkPM25Alert();
+    lastDSMProcess = millis();
+  }
+  
+  // Actualizar pantalla OLED cada segundo
+  if (millis() - lastDisplayUpdate > displayInterval) {
+    updateDisplay();
+    lastDisplayUpdate = millis();
+  }
+  
+  // Manejar parpadeo de alerta
+  if ((alertActivePM25 || alertActiveCO2) && millis() - lastAlertBlink > alertBlinkInterval) {
+    alertBlinkState = !alertBlinkState;
+    lastAlertBlink = millis();
+  }
+  
+  // Enviar datos a ThingSpeak cada 20 segundos
+  if (millis() - lastThingSpeakUpdate > thingspeakInterval) {
+    if (WiFi.status() == WL_CONNECTED) {
+      sendToThingSpeak();
+    } else {
+      Serial.println("WiFi desconectado - Reconectando...");
+      connectToWiFi();
+    }
+    lastThingSpeakUpdate = millis();
+  }
+}
+
+void checkPM25Alert() {
+  if (concentration > PM25_ALERT_LIMIT) {
+    alertActivePM25 = true;
+    Serial.println("ALERTA PM2.5: Supera 15 μg/m³ - Valor: " + String(concentration, 1));
+  } else {
+    alertActivePM25 = false;
+    if (concentration > 0) {
+      Serial.println("PM2.5 dentro de límites - Valor: " + String(concentration, 1));
+    }
+  }
+  updateAlertMessage();
+}
+
+void checkCO2Alert() {
+  if (mq135_ppm > CO2_ALERT_LIMIT) {
+    alertActiveCO2 = true;
+    Serial.println("ALERTA CO2: Supera 5000 ppm - Valor: " + String(mq135_ppm, 0));
+  } else {
+    alertActiveCO2 = false;
+    Serial.println("CO2 dentro de límites - Valor: " + String(mq135_ppm, 0));
+  }
+  updateAlertMessage();
+}
+
+void updateAlertMessage() {
+  if (alertActivePM25 && alertActiveCO2) {
+    alertMessage = "PM2.5>15 & CO2>5000";
+  } else if (alertActivePM25) {
+    alertMessage = "ALERTA! PM2.5 > 15";
+  } else if (alertActiveCO2) {
+    alertMessage = "ALERTA! CO2 > 5000";
+  } else {
+    alertMessage = "AIRE BUENO";
+  }
+}
+
+void initializeOLED() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+  
+  if(!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("Error inicializando OLED");
+    for(;;);
+  }
+  
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("AirSense32");
+  display.println("ThingSpeak: ON");
+  display.println("Inicializando...");
+  display.display();
+  delay(2000);
+  
+  Serial.println("OLED inicializado correctamente");
+}
+
+void updateDisplay() {
+  display.clearDisplay();
+  
+  // Encabezado
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("AirSense32 - ThingSpeak");
+  display.drawLine(0, 10, 128, 10, SSD1306_WHITE);
+  
+  // Temperatura
+  display.setCursor(0, 15);
+  display.print("Temp: ");
+  display.print(temperature, 1);
+  display.println(" C");
+  
+  // PM2.5 con indicador de alerta
+  display.setCursor(0, 25);
+  display.print("PM2.5: ");
+  display.print(concentration, 1);
+  display.println(" ug/m3");
+  if (alertActivePM25) {
+    display.setCursor(100, 25);
+    display.print("alerta");
+  }
+  
+  // CO2 con indicador de alerta
+  display.setCursor(0, 35);
+  display.print("CO2: ");
+  display.print(mq135_ppm, 0);
+  display.println(" ppm");
+  if (alertActiveCO2) {
+    display.setCursor(100, 35);
+    display.print("alerta");
+  }
+  
+  // Estado general
+  display.setCursor(0, 45);
+  display.print("Estado: ");
+  if (alertActivePM25 || alertActiveCO2) {
+    display.println("ALERTA");
+  } else {
+    display.println("NORMAL");
+  }
+  
+  // Estado WiFi y ThingSpeak
+  display.setCursor(0, 55);
+  display.print("WiFi:");
+  display.println(WiFi.status() == WL_CONNECTED ? "OK" : "NO");
+  
+  // Mostrar alerta si está activa (con parpadeo)
+  if ((alertActivePM25 || alertActiveCO2) && alertBlinkState) {
+    display.fillRect(0, 0, 128, 10, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setCursor(2, 1);
+    
+    if (alertActivePM25 && alertActiveCO2) {
+      display.print("ALERTA DUAL!");
+    } else if (alertActivePM25) {
+      display.print("ALERTA PM2.5!");
+    } else {
+      display.print("ALERTA CO2!");
+    }
+    
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 55);
+    display.print(alertMessage);
+  }
+  
+  display.display();
+}
+
+void connectToWiFi() {
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("Conectando WiFi");
+  display.print("SSID: ");
+  display.println(ssid);
+  display.display();
+  
+  Serial.println();
+  Serial.print("Conectando a WiFi: ");
+  Serial.println(ssid);
+  
+  WiFi.begin(ssid, password);
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(1000);
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n WiFi conectado!");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\n Fallo en conexión WiFi");
+  }
+}
+
+void readDHT() {
+  float temp = dht.readTemperature();
+  
+  if (!isnan(temp)) {
+    temperature = temp;
+    Serial.printf("DHT11 - Temp: %.1f°C\n", temperature);
+  } else {
+    Serial.println("Error leyendo DHT11");
+  }
+}
+
+void processDSM501A() {
+  noInterrupts();
+  unsigned long lpo = lowpulseoccupancy;
+  lowpulseoccupancy = 0;
+  pulseCount = micros();
+  interrupts();
+  
+  if (lpo > 0) {
+    ratio = lpo / (sampletime_ms * 10.0);
+    concentration = 1.1 * pow(ratio, 3) - 3.8 * pow(ratio, 2) + 520 * ratio + 0.62;
+    
+    if (concentration < 0) concentration = 0;
+    if (concentration > 1000) concentration = 1000;
+    
+    Serial.printf("DSM501A - PM2.5: %.2f μg/m³\n", concentration);
+  } else {
+    Serial.println("DSM501A - Sin datos de pulsos");
+    concentration = 0;
+  }
+}
+
+void readMQ135() {
+  int sensorValue = analogRead(MQ135_PIN);
+  
+  if (sensorValue < 100 || sensorValue > 4000) {
+    Serial.println("MQ135 - Lectura ADC fuera de rango: " + String(sensorValue));
+    return;
+  }
+  
+  mq135_voltage = sensorValue * (3.3 / 4095.0);
+  
+  if (mq135_voltage > 0.1 && mq135_voltage < 3.2) {
+    float RS = (3.3 - mq135_voltage) / mq135_voltage * 10.0;
+    mq135_ppm = 116.6020682 * pow((RS/R0), -2.769034857);
+    
+    if (mq135_ppm < 300) mq135_ppm = 300;
+    if (mq135_ppm > 10000) mq135_ppm = 10000;
+    
+    Serial.printf(" MQ135 - CO₂: %.0f ppm\n", mq135_ppm);
+  } else {
+    Serial.println(" MQ135 - Voltaje fuera de rango: " + String(mq135_voltage, 3) + "V");
+  }
+}
+
+void sendToThingSpeak() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    
+    // Construir URL con la API Key correcta
+    String url = String(thingspeak_server);
+    url += "?api_key=" + String(thingspeak_api_key);
+    url += "&field1=" + String(temperature, 1);
+    url += "&field2=" + String(concentration, 1);
+    url += "&field3=" + String(mq135_ppm, 0);
+    
+    Serial.println("Enviando a ThingSpeak...");
+    Serial.println("Datos enviados:");
+    Serial.println("   - Temperatura: " + String(temperature, 1) + "°C");
+    Serial.println("   - PM2.5: " + String(concentration, 1) + " μg/m³");
+    Serial.println("   - CO2: " + String(mq135_ppm, 0) + " ppm");
+    
+    http.begin(url);
+    int httpResponseCode = http.GET();
+    
+    if (httpResponseCode > 0) {
+      String response = http.getString();
+      Serial.println("ThingSpeak - Éxito! Código: " + String(httpResponseCode));
+      
+      // Actualizar pantalla con estado de envío
+      display.setCursor(70, 55);
+      display.print("TS:OK");
+      display.display();
+    } else {
+      Serial.println("Error HTTP: " + String(httpResponseCode));
+      
+      // Actualizar pantalla con error
+      display.setCursor(70, 55);
+      display.print("TS:ERR");
+      display.display();
+    }
+    
+    http.end();
+  } else {
+    Serial.println("WiFi no conectado - No se puede enviar a ThingSpeak");
+  }
+}
